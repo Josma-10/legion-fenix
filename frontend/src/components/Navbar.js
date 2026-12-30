@@ -12,6 +12,7 @@ import {
   LogIn,
   Layers,
   HeartPulse,
+  Sparkles,
 } from 'lucide-react';
 import { clearSession, getStoredUser } from '../utils/auth';
 import InstallAppButton from './InstallAppButton';
@@ -91,6 +92,18 @@ export default function Navbar({ subtitle = null }) {
             className="px-3 py-2 rounded-lg text-texto-secundario hover:text-white hover:bg-neutral-800/70 transition"
           >
             Tarifas
+          </Link>
+
+          <Link
+            href="/asistente-ia"
+            className={`px-3 py-2 rounded-lg transition inline-flex items-center gap-1.5 whitespace-nowrap ${
+              router.pathname.startsWith('/asistente-ia')
+                ? 'bg-[#b91c1c] text-white font-semibold shadow'
+                : 'text-texto-secundario hover:text-white hover:bg-neutral-800/70'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 text-[#dc2626]" />
+            Asistente IA
           </Link>
 
           {canSeeParents && (
@@ -215,6 +228,18 @@ export default function Navbar({ subtitle = null }) {
             className="block px-3 py-2.5 rounded-lg text-sm font-medium hover:bg-vinotinto/40 text-amber-300"
           >
             Tarifas Oficiales (Bs.)
+          </Link>
+          <Link
+            href="/asistente-ia"
+            onClick={() => setMenuOpen(false)}
+            className={`flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm font-medium transition ${
+              router.pathname.startsWith('/asistente-ia')
+                ? 'bg-[#b91c1c]/40 text-white border border-[#dc2626]/50'
+                : 'hover:bg-vinotinto/40 text-neutral-200'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 text-[#dc2626]" />
+            Asistente IA
           </Link>
           {canSeeParents && (
             <Link

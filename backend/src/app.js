@@ -12,6 +12,7 @@ const pagosRoutes = require('./modules/pagos/pagos.routes');
 const entrenadoresRoutes = require('./modules/entrenadores/entrenadores.routes');
 const fisioRoutes = require('./modules/fisio/fisio.routes');
 const adminRoutes = require('./modules/admin/admin.routes');
+const asistenteIaRoutes = require('./modules/asistenteIa/asistenteIa.routes');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -68,6 +69,7 @@ app.use('/api/payments', pagosRoutes);
 app.use('/api/coach', entrenadoresRoutes);
 app.use('/api/fisio', fisioRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/asistente-ia', asistenteIaRoutes);
 
 // Manejador de errores de Multer y rutas
 app.use((err, _req, res, _next) => {
