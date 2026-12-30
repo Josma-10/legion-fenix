@@ -156,6 +156,7 @@ export default function AsistenteIaWorkspace() {
   // Dictado STT
   const [isListening, setIsListening] = useState(false);
   const [sttSupported, setSttSupported] = useState(false);
+  const [micNotice, setMicNotice] = useState('');
   const recognitionRef = useRef(null);
 
   // Entrada y estado de respuesta
@@ -166,6 +167,7 @@ export default function AsistenteIaWorkspace() {
   const [lastFailedTurn, setLastFailedTurn] = useState(null);
   const [openSourcesIds, setOpenSourcesIds] = useState({});
   const [copiedId, setCopiedId] = useState(null);
+  const sendingRef = useRef(false);
 
   // Adaptador IA (Motor desacoplado)
   const [adapterConfig, setAdapterConfig] = useState(loadAdapterConfig);
@@ -316,11 +318,9 @@ export default function AsistenteIaWorkspace() {
       window.SpeechRecognition || window.webkitSpeechRecognition;
 
     if (!SpeechRecognition) {
-      setErrorState({
-        message:
-          'Tu navegador actual no soporta reconocimiento de voz (SpeechRecognition). Prueba en Google Chrome o Microsoft Edge.',
-        code: 'STT_UNSUPPORTED',
-      });
+      setMicNotice(
+        'Tu navegador actual no soporta reconocimiento de voz (SpeechRecognition). Prueba en Google Chrome o Microsoft Edge.'
+      );
       return;
     }
 
@@ -339,7 +339,7 @@ export default function AsistenteIaWorkspace() {
 
     recognition.onstart = () => {
       setIsListening(true);
-      setErrorState(null);
+      setMicNotice('');
     };
 
     recognition.onresult = (event) => {
@@ -352,12 +352,23 @@ export default function AsistenteIaWorkspace() {
 
     recognition.onerror = (ev) => {
       setIsListening(false);
-      if (ev.error !== 'aborted') {
-        setErrorState({
-          message: `No se pudo capturar audio del micrófono (${ev.error}). Verifica los permisos del navegador.`,
-          code: 'STT_ERROR',
-        });
-      }
+      if (ev.error === 'aborted') return;
+      const messagesByError = {
+        'no-speech':
+          'No se detectó voz en el micrófono. Pulsa el micrófono y habla de inmediato, o escribe tu pregunta.',
+        'audio-capture':
+          'No se detectó ningún micrófono conectado o disponible en tu PC.',
+        'not-allowed':
+          'Permiso de micrófono denegado. Habilítalo en el ícono de candado/configuración del navegador.',
+        'service-not-allowed':
+          'Permiso de micrófono denegado por el navegador.',
+        network:
+          'El dictado por voz del navegador falló por conexión de red. Puedes escribir tu pregunta normalmente.',
+      };
+      setMicNotice(
+        messagesByError[ev.error] ||
+          `No se pudo capturar audio del micrófono (${ev.error}). Puedes escribir tu pregunta normalmente.`
+      );
     };
 
     recognition.onend = () => {
@@ -421,13 +432,20 @@ export default function AsistenteIaWorkspace() {
   // Enviar mensaje al adaptador IA
   const submitMessage = async (
     rawText,
-    { overrideMode = null, overrideNotebook = null, isRetry = false } = {}
+    {
+      overrideMode = null,
+      overrideNotebook = null,
+      overrideAdapterConfig = null,
+      isRetry = false,
+    } = {}
   ) => {
     const trimmed = String(rawText || '').trim();
-    if (!trimmed || isResponding || !activeChat) return;
+    if (!trimmed || sendingRef.current || isResponding || !activeChat) return;
 
+    sendingRef.current = true;
     stopSpeaking();
     setErrorState(null);
+    setMicNotice('');
 
     const usedMode = overrideMode || mode;
     const usedNotebook = overrideNotebook || activeNotebook;
@@ -463,6 +481,8 @@ export default function AsistenteIaWorkspace() {
         )
       );
       setInput('');
+    } else if (lastFailedTurn?.messages?.length) {
+      updatedMessages = lastFailedTurn.messages;
     }
 
     setLastFailedTurn({
@@ -481,7 +501,7 @@ export default function AsistenteIaWorkspace() {
         mode: usedMode,
         style,
         notebook: usedNotebook,
-        adapterConfig,
+        adapterConfig: overrideAdapterConfig || adapterConfig,
         onStatusChange: (status) => setStatusLabel(status),
       });
 
@@ -520,6 +540,7 @@ export default function AsistenteIaWorkspace() {
         code: err?.code || 'AI_ERROR',
       });
     } finally {
+      sendingRef.current = false;
       setIsResponding(false);
       setStatusLabel('');
     }
@@ -539,6 +560,14 @@ export default function AsistenteIaWorkspace() {
     setAdapterConfig(nextCfg);
     saveAdapterConfig(nextCfg);
     setErrorState(null);
+    if (lastFailedTurn) {
+      submitMessage(lastFailedTurn.text, {
+        overrideMode: lastFailedTurn.mode,
+        overrideNotebook: lastFailedTurn.notebook,
+        overrideAdapterConfig: nextCfg,
+        isRetry: true,
+      });
+    }
   };
 
   const handleCopy = (id, text) => {
@@ -1086,6 +1115,22 @@ export default function AsistenteIaWorkspace() {
         {/* BARRA DE ENTRADA INFERIOR */}
         <footer className="p-3 sm:p-4 bg-[#111116]/95 border-t border-white/10">
           <div className="max-w-3xl mx-auto space-y-2">
+            {micNotice && (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200">
+                <span className="flex items-center gap-2">
+                  <MicOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>{micNotice}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMicNotice('')}
+                  className="p-0.5 rounded hover:bg-white/10 text-amber-300"
+                  aria-label="Cerrar aviso"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
