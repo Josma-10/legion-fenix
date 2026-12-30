@@ -12,6 +12,25 @@ exports.health = (_req, res) => {
   });
 };
 
+function sanitizeAttachments(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .slice(0, 4)
+    .filter((a) => a && typeof a.name === 'string')
+    .map((a) => ({
+      name: String(a.name).slice(0, 120),
+      kind: String(a.kind || 'document'),
+      mimeType: String(a.mimeType || 'application/octet-stream').slice(0, 100),
+      size: Number(a.size) || 0,
+      base64Data:
+        typeof a.base64Data === 'string' && a.base64Data.length <= 8_500_000
+          ? a.base64Data
+          : '',
+      textContent:
+        typeof a.textContent === 'string' ? a.textContent.slice(0, 25000) : '',
+    }));
+}
+
 exports.chat = async (req, res) => {
   try {
     const {
@@ -31,14 +50,15 @@ exports.chat = async (req, res) => {
 
     const sanitizedMessages = messages
       .slice(-20)
-      .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
       .map((m) => ({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: m.content.slice(0, 6000),
-      }));
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: typeof m?.content === 'string' ? m.content.slice(0, 6000) : '',
+        attachments: sanitizeAttachments(m?.attachments),
+      }))
+      .filter((m) => m.content.trim().length > 0 || m.attachments.length > 0);
 
     if (sanitizedMessages.length === 0) {
-      return res.status(400).json({ error: 'El mensaje no puede estar vacío.' });
+      return res.status(400).json({ error: 'El mensaje o adjunto no puede estar vacío.' });
     }
 
     let result;

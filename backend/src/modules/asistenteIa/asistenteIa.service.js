@@ -138,6 +138,36 @@ function shouldUseWebSearch(message = '', mode = 'rapido') {
   );
 }
 
+function buildGeminiParts(message) {
+  const parts = [];
+  let text = String(message.content || '').trim();
+  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+
+  for (const att of attachments) {
+    const mime = String(att.mimeType || '').toLowerCase();
+    const isBinaryMultimodal =
+      mime.startsWith('image/') ||
+      mime.startsWith('audio/') ||
+      mime === 'application/pdf';
+
+    if (att.base64Data && isBinaryMultimodal) {
+      parts.push({
+        inlineData: {
+          mimeType: att.mimeType,
+          data: att.base64Data,
+        },
+      });
+    } else if (att.textContent) {
+      text += `\n\n[Documento adjunto: ${att.name}]\n${att.textContent}`;
+    } else {
+      text += `\n\n[Archivo adjunto: ${att.name} (${att.mimeType || 'archivo'})]`;
+    }
+  }
+
+  parts.push({ text: text || 'Analiza los archivos adjuntos.' });
+  return parts;
+}
+
 /**
  * Ejecuta una conversación usando Google Gemini (@google/genai) con Web Grounding opcional.
  */
@@ -156,7 +186,7 @@ async function chatWithGemini({ messages, mode, style, notebook, model, apiKey, 
 
   const contents = messages.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: String(m.content || '') }],
+    parts: buildGeminiParts(m),
   }));
 
   const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
@@ -238,10 +268,21 @@ async function chatWithOpenAICompatible({ provider, messages, mode, style, noteb
     temperature: 0.7,
     messages: [
       { role: 'system', content: systemInstruction },
-      ...messages.map((m) => ({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: String(m.content || ''),
-      })),
+      ...messages.map((m) => {
+        let content = String(m.content || '');
+        const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+        for (const att of attachments) {
+          if (att.textContent) {
+            content += `\n\n[Documento adjunto: ${att.name}]\n${att.textContent}`;
+          } else {
+            content += `\n\n[Adjunto: ${att.name} (${att.mimeType})]`;
+          }
+        }
+        return {
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: content || 'Analiza el archivo adjunto.',
+        };
+      }),
     ],
   };
 

@@ -84,9 +84,39 @@ export function needsWebGrounding(text = '', mode = 'rapido') {
   );
 }
 
-function buildLocalDemoResponse({ lastMessage, mode, style, notebook }) {
+function buildLocalDemoResponse({
+  lastMessage,
+  attachments = [],
+  mode,
+  style,
+  notebook,
+}) {
   const clean = String(lastMessage || '').trim();
   const lower = clean.toLowerCase();
+
+  if (attachments.length > 0) {
+    const resumenAdjuntos = attachments
+      .map((a) => `**${a.name}** (${a.kind}, ${Math.max(1, Math.round((a.size || 0) / 1024))} KB)`)
+      .join(', ');
+
+    const textPreview = attachments.find((a) => a.textContent)?.textContent;
+    const extraPreview = textPreview
+      ? `\n\nExtracto leído del documento:\n\`${textPreview.slice(0, 220).replace(/\s+/g, ' ')}...\``
+      : '';
+
+    return {
+      reply: `He recibido tus archivos adjuntos: ${resumenAdjuntos}.${extraPreview}\n\nEn el **Modo Simulación Sandbox** ya se valida la carga, previsualización y envío multimodal. Para que un modelo de IA analice en profundidad el contenido visual de la imagen, transcriba el audio o resuma el PDF completo, configura una API Key gratuita de **Google Gemini 2.5 Flash** en el botón **Motor IA**.\n\n¿Qué te gustaría hacer con ${attachments.length === 1 ? 'este archivo' : 'estos archivos'}?`,
+      followUpOptions: [
+        'Resumir los puntos clave del archivo',
+        'Explicarlo paso a paso',
+        'Configurar Gemini para análisis real',
+      ],
+      sources: [],
+      usedWebSearch: false,
+      provider: 'sandbox-demo',
+      model: 'local-interactive-demo',
+    };
+  }
 
   // Saludo o entrada muy ambigua -> pedir aclaración amable
   if (
@@ -185,11 +215,17 @@ export async function sendAssistantMessage({
   const selectedMeta =
     AI_PROVIDERS.find((p) => p.id === cfg.providerId) || AI_PROVIDERS[0];
 
-  const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
+  const lastUserTurn = [...messages].reverse().find((m) => m.role === 'user');
+  const lastUserMsg = lastUserTurn?.content || '';
+  const lastAttachments = Array.isArray(lastUserTurn?.attachments) ? lastUserTurn.attachments : [];
   const willSearchWeb =
     selectedMeta.supportsWebSearch && needsWebGrounding(lastUserMsg, mode);
 
-  onStatusChange?.('Analizando tu solicitud…');
+  onStatusChange?.(
+    lastAttachments.length > 0
+      ? 'Procesando archivos adjuntos y solicitud…'
+      : 'Analizando tu solicitud…'
+  );
 
   if (selectedMeta.provider === 'sandbox-demo') {
     await new Promise((r) => setTimeout(r, 450));
@@ -201,6 +237,7 @@ export async function sendAssistantMessage({
     await new Promise((r) => setTimeout(r, 400));
     return buildLocalDemoResponse({
       lastMessage: lastUserMsg,
+      attachments: lastAttachments,
       mode,
       style,
       notebook,
@@ -225,9 +262,20 @@ export async function sendAssistantMessage({
 
   try {
     const payload = {
-      messages: messages.map((m) => ({
+      messages: messages.map((m, idx) => ({
         role: m.role,
         content: m.content,
+        // Enviar binarios pesados solo si existen adjuntos; en mensajes anteriores mantener texto/metadatos para ahorrar ancho de banda
+        attachments: Array.isArray(m.attachments)
+          ? m.attachments.map((a) => ({
+              name: a.name,
+              kind: a.kind,
+              mimeType: a.mimeType,
+              size: a.size,
+              base64Data: idx >= messages.length - 4 ? a.base64Data || '' : '',
+              textContent: a.textContent || '',
+            }))
+          : [],
       })),
       mode,
       style,

@@ -26,6 +26,10 @@ import {
   X,
   Zap,
   ListChecks,
+  Paperclip,
+  Image as ImageIcon,
+  FileAudio,
+  FileText,
 } from 'lucide-react';
 import {
   AI_PROVIDERS,
@@ -102,6 +106,102 @@ function cleanTextForSpeech(text = '') {
     .trim();
 }
 
+const MAX_ATTACHMENTS = 4;
+const MAX_FILE_SIZE_BYTES = 6 * 1024 * 1024; // 6 MB por archivo
+const TEXT_FILE_REGEX = /\.(txt|md|csv|json|js|ts|jsx|tsx|py|html|css|sql|xml|yaml|yml|log|env)$/i;
+
+function formatBytes(bytes = 0) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function readAsText(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('No se pudo leer el texto del documento.'));
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+async function processSelectedFile(file) {
+  const mime = String(file.type || '').toLowerCase();
+  const isImage = mime.startsWith('image/');
+  const isAudio = mime.startsWith('audio/');
+  const isPdf = mime === 'application/pdf' || /\.pdf$/i.test(file.name);
+  const isText = mime.startsWith('text/') || TEXT_FILE_REGEX.test(file.name);
+
+  let kind = 'document';
+  if (isImage) kind = 'image';
+  else if (isAudio) kind = 'audio';
+  else if (isPdf) kind = 'pdf';
+
+  let base64Data = '';
+  let previewUrl = '';
+  let textContent = '';
+
+  if (isImage || isAudio || isPdf) {
+    const dataUrl = await readAsDataUrl(file);
+    const commaIdx = dataUrl.indexOf(',');
+    base64Data = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+    if (isImage || isAudio) {
+      previewUrl = dataUrl;
+    }
+  } else if (isText) {
+    textContent = (await readAsText(file)).slice(0, 25000);
+  } else {
+    // Otros documentos binarios (.docx, .xlsx, etc.): enviar base64 si cabe o metadatos
+    const dataUrl = await readAsDataUrl(file);
+    const commaIdx = dataUrl.indexOf(',');
+    base64Data = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+  }
+
+  return {
+    id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: file.name,
+    kind,
+    mimeType: file.type || (isPdf ? 'application/pdf' : 'application/octet-stream'),
+    size: file.size || 0,
+    base64Data,
+    previewUrl,
+    textContent,
+  };
+}
+
+function sanitizeChatsForStorage(chatList) {
+  return chatList.slice(0, 30).map((chat) => ({
+    ...chat,
+    messages: (chat.messages || []).map((msg) => ({
+      ...msg,
+      attachments: Array.isArray(msg.attachments)
+        ? msg.attachments.map((att) => ({
+            id: att.id,
+            name: att.name,
+            kind: att.kind,
+            mimeType: att.mimeType,
+            size: att.size,
+            // Conservar solo miniaturas ligeras de imagen (<180KB) en localStorage para no agotar cuota
+            previewUrl:
+              att.kind === 'image' && att.previewUrl && att.previewUrl.length < 240000
+                ? att.previewUrl
+                : '',
+            textContent: att.textContent ? att.textContent.slice(0, 2000) : '',
+          }))
+        : [],
+    })),
+  }));
+}
+
 function FormattedMessageText({ text }) {
   const paragraphs = String(text || '').split('\n');
   return (
@@ -159,8 +259,10 @@ export default function AsistenteIaWorkspace() {
   const [micNotice, setMicNotice] = useState('');
   const recognitionRef = useRef(null);
 
-  // Entrada y estado de respuesta
+  // Entrada, adjuntos y estado de respuesta
   const [input, setInput] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState([]);
+  const [isDragging, setIsDragging] = useState(false);
   const [isResponding, setIsResponding] = useState(false);
   const [statusLabel, setStatusLabel] = useState('');
   const [errorState, setErrorState] = useState(null);
@@ -176,6 +278,7 @@ export default function AsistenteIaWorkspace() {
 
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   // Inicialización de localStorage y capacidades de voz del navegador
   useEffect(() => {
@@ -241,11 +344,14 @@ export default function AsistenteIaWorkspace() {
     };
   }, []);
 
-  // Guardar chats en localStorage
+  // Guardar chats en localStorage (sin binarios pesados para respetar el límite de 5 MB)
   useEffect(() => {
     if (!hydrated || typeof window === 'undefined') return;
     try {
-      localStorage.setItem(STORAGE_CHATS_KEY, JSON.stringify(chats.slice(0, 30)));
+      localStorage.setItem(
+        STORAGE_CHATS_KEY,
+        JSON.stringify(sanitizeChatsForStorage(chats))
+      );
     } catch {
       // noop
     }
@@ -429,6 +535,57 @@ export default function AsistenteIaWorkspace() {
     });
   };
 
+  const handleFilesSelected = async (fileList) => {
+    const incoming = Array.from(fileList || []);
+    if (incoming.length === 0) return;
+
+    setMicNotice('');
+    const availableSlots = MAX_ATTACHMENTS - pendingAttachments.length;
+    if (availableSlots <= 0) {
+      setMicNotice(`Máximo ${MAX_ATTACHMENTS} archivos adjuntos por mensaje.`);
+      return;
+    }
+
+    const accepted = [];
+    for (const file of incoming.slice(0, availableSlots)) {
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        setMicNotice(
+          `"${file.name}" supera el límite de ${formatBytes(MAX_FILE_SIZE_BYTES)} por archivo.`
+        );
+        continue;
+      }
+      try {
+        const processed = await processSelectedFile(file);
+        accepted.push(processed);
+      } catch {
+        setMicNotice(`No se pudo cargar "${file.name}".`);
+      }
+    }
+
+    if (accepted.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...accepted].slice(0, MAX_ATTACHMENTS));
+    }
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const removePendingAttachment = (attId) => {
+    setPendingAttachments((prev) => prev.filter((a) => a.id !== attId));
+  };
+
+  const handlePaste = (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const files = items
+      .filter((it) => it.kind === 'file')
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (files.length > 0) {
+      e.preventDefault();
+      handleFilesSelected(files);
+    }
+  };
+
   // Enviar mensaje al adaptador IA
   const submitMessage = async (
     rawText,
@@ -439,8 +596,20 @@ export default function AsistenteIaWorkspace() {
       isRetry = false,
     } = {}
   ) => {
+    const attachmentsToSend = !isRetry ? pendingAttachments : [];
     const trimmed = String(rawText || '').trim();
-    if (!trimmed || sendingRef.current || isResponding || !activeChat) return;
+    const effectiveContent =
+      trimmed ||
+      (attachmentsToSend.length > 0 ? 'Analiza estos archivos adjuntos.' : '');
+
+    if (
+      (!effectiveContent && attachmentsToSend.length === 0) ||
+      sendingRef.current ||
+      isResponding ||
+      !activeChat
+    ) {
+      return;
+    }
 
     sendingRef.current = true;
     stopSpeaking();
@@ -456,14 +625,18 @@ export default function AsistenteIaWorkspace() {
       const userMsg = {
         id: `msg_${Date.now()}_u`,
         role: 'user',
-        content: trimmed,
+        content: effectiveContent,
+        attachments: attachmentsToSend,
         timestamp: new Date().toISOString(),
       };
       updatedMessages = [...activeChat.messages, userMsg];
 
+      const titleBase =
+        trimmed ||
+        (attachmentsToSend[0] ? `Adjunto: ${attachmentsToSend[0].name}` : 'Nueva conversación');
       const newTitle =
         activeChat.messages.length === 0
-          ? trimmed.slice(0, 42) + (trimmed.length > 42 ? '…' : '')
+          ? titleBase.slice(0, 42) + (titleBase.length > 42 ? '…' : '')
           : activeChat.title;
 
       setChats((prev) =>
@@ -481,19 +654,24 @@ export default function AsistenteIaWorkspace() {
         )
       );
       setInput('');
+      setPendingAttachments([]);
     } else if (lastFailedTurn?.messages?.length) {
       updatedMessages = lastFailedTurn.messages;
     }
 
     setLastFailedTurn({
-      text: trimmed,
+      text: effectiveContent,
       mode: usedMode,
       notebook: usedNotebook,
       messages: updatedMessages,
     });
 
     setIsResponding(true);
-    setStatusLabel('Analizando tu solicitud…');
+    setStatusLabel(
+      attachmentsToSend.length > 0
+        ? 'Procesando archivos adjuntos…'
+        : 'Analizando tu solicitud…'
+    );
 
     try {
       const aiRes = await sendAssistantMessage({
@@ -974,9 +1152,49 @@ export default function AsistenteIaWorkspace() {
                       )}
 
                       {isUser ? (
-                        <p className="text-sm whitespace-pre-wrap leading-relaxed">
-                          {msg.content}
-                        </p>
+                        <div className="space-y-2.5">
+                          {Array.isArray(msg.attachments) && msg.attachments.length > 0 && (
+                            <div className="flex flex-wrap gap-2">
+                              {msg.attachments.map((att) => (
+                                <div
+                                  key={att.id}
+                                  className="rounded-xl bg-black/30 border border-white/20 p-2 text-xs max-w-[240px]"
+                                >
+                                  {att.kind === 'image' && att.previewUrl ? (
+                                    <img
+                                      src={att.previewUrl}
+                                      alt={att.name}
+                                      className="max-h-36 w-auto rounded-lg object-cover mb-1.5"
+                                    />
+                                  ) : null}
+                                  {att.kind === 'audio' && att.previewUrl ? (
+                                    <audio
+                                      controls
+                                      src={att.previewUrl}
+                                      className="h-8 max-w-[210px] mb-1"
+                                    />
+                                  ) : null}
+                                  <div className="flex items-center gap-1.5 text-[11px] text-white/90">
+                                    {att.kind === 'image' ? (
+                                      <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+                                    ) : att.kind === 'audio' ? (
+                                      <FileAudio className="w-3.5 h-3.5 shrink-0" />
+                                    ) : (
+                                      <FileText className="w-3.5 h-3.5 shrink-0" />
+                                    )}
+                                    <span className="truncate font-medium">{att.name}</span>
+                                    <span className="text-[10px] text-white/65 shrink-0">
+                                      ({formatBytes(att.size)})
+                                    </span>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          <p className="text-sm whitespace-pre-wrap leading-relaxed">
+                            {msg.content}
+                          </p>
+                        </div>
                       ) : (
                         <FormattedMessageText text={msg.content} />
                       )}
@@ -1113,7 +1331,23 @@ export default function AsistenteIaWorkspace() {
         </div>
 
         {/* BARRA DE ENTRADA INFERIOR */}
-        <footer className="p-3 sm:p-4 bg-[#111116]/95 border-t border-white/10">
+        <footer
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragging(false);
+            if (e.dataTransfer?.files?.length) {
+              handleFilesSelected(e.dataTransfer.files);
+            }
+          }}
+          className={`p-3 sm:p-4 bg-[#111116]/95 border-t transition ${
+            isDragging ? 'border-[#dc2626] bg-[#dc2626]/10' : 'border-white/10'
+          }`}
+        >
           <div className="max-w-3xl mx-auto space-y-2">
             {micNotice && (
               <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200">
@@ -1131,6 +1365,56 @@ export default function AsistenteIaWorkspace() {
                 </button>
               </div>
             )}
+
+            {/* PREVISUALIZACIÓN DE ADJUNTOS ANTES DE ENVIAR */}
+            {pendingAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-2 p-2 rounded-xl bg-black/40 border border-white/10">
+                {pendingAttachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#181820] border border-white/15 text-xs text-neutral-200 max-w-[230px]"
+                  >
+                    {att.kind === 'image' && att.previewUrl ? (
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="w-8 h-8 rounded object-cover shrink-0 border border-white/10"
+                      />
+                    ) : att.kind === 'audio' ? (
+                      <FileAudio className="w-4 h-4 text-amber-400 shrink-0" />
+                    ) : (
+                      <FileText className="w-4 h-4 text-red-400 shrink-0" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[11px] font-semibold text-white">
+                        {att.name}
+                      </p>
+                      <p className="text-[10px] text-neutral-400">
+                        {formatBytes(att.size)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removePendingAttachment(att.id)}
+                      className="p-1 rounded hover:bg-white/10 text-neutral-400 hover:text-red-400 shrink-0"
+                      title="Quitar archivo"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/*,audio/*,.pdf,.txt,.md,.csv,.json,.js,.ts,.jsx,.tsx,.py,.html,.css,.sql,.xml,.yaml,.yml,.log,.doc,.docx,.xls,.xlsx"
+              onChange={(e) => handleFilesSelected(e.target.files)}
+              className="hidden"
+            />
+
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1138,6 +1422,17 @@ export default function AsistenteIaWorkspace() {
               }}
               className="flex items-end gap-2 bg-[#0b0b0e] border border-white/15 focus-within:border-[#dc2626] rounded-2xl p-2 transition"
             >
+              {/* Botón Adjuntar (Imágenes, Audios, Documentos) */}
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isResponding || pendingAttachments.length >= MAX_ATTACHMENTS}
+                title="Adjuntar imagen, audio o documento (PDF, TXT, CSV, código)"
+                className="p-2.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-40 text-neutral-300 hover:text-white transition shrink-0"
+              >
+                <Paperclip className="w-4 h-4" />
+              </button>
+
               {/* Botón Micrófono (STT) */}
               <button
                 type="button"
@@ -1170,6 +1465,7 @@ export default function AsistenteIaWorkspace() {
                 rows={1}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
+                onPaste={handlePaste}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
@@ -1179,7 +1475,7 @@ export default function AsistenteIaWorkspace() {
                 placeholder={
                   isListening
                     ? 'Escuchando en español… habla ahora'
-                    : 'Escribe tu pregunta o instrucción… (Enter para enviar)'
+                    : 'Escribe, dicta o adjunta imagen, audio o documento…'
                 }
                 className="flex-1 bg-transparent text-sm text-white placeholder-neutral-500 px-2 py-2 resize-none max-h-36 focus:outline-none"
               />
@@ -1197,7 +1493,7 @@ export default function AsistenteIaWorkspace() {
 
               <button
                 type="submit"
-                disabled={!input.trim() || isResponding}
+                disabled={(!input.trim() && pendingAttachments.length === 0) || isResponding}
                 className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#dc2626] to-[#b91c1c] hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold flex items-center gap-1.5 transition shrink-0"
               >
                 <Send className="w-4 h-4" />
@@ -1209,7 +1505,7 @@ export default function AsistenteIaWorkspace() {
               <span>
                 {isListening
                   ? '🎙️ Micrófono activo (español)'
-                  : 'Módulo experimental aislado • Guardado automático en este navegador'}
+                  : 'Adjunta o arrastra imágenes, audios o documentos (máx. 6 MB)'}
               </span>
               <span>Shift + Enter para nueva línea</span>
             </div>

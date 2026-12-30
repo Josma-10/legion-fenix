@@ -89,6 +89,63 @@ function shouldUseWebSearch(message = '', mode = 'rapido') {
   );
 }
 
+export const config = {
+  api: {
+    bodyParser: {
+      sizeLimit: '12mb',
+    },
+  },
+};
+
+function sanitizeAttachments(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .slice(0, 4)
+    .filter((a) => a && typeof a.name === 'string')
+    .map((a) => ({
+      name: String(a.name).slice(0, 120),
+      kind: String(a.kind || 'document'),
+      mimeType: String(a.mimeType || 'application/octet-stream').slice(0, 100),
+      size: Number(a.size) || 0,
+      base64Data:
+        typeof a.base64Data === 'string' && a.base64Data.length <= 8500000
+          ? a.base64Data
+          : '',
+      textContent:
+        typeof a.textContent === 'string' ? a.textContent.slice(0, 25000) : '',
+    }));
+}
+
+function buildRestGeminiParts(message) {
+  const parts = [];
+  let text = String(message.content || '').trim();
+  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+
+  for (const att of attachments) {
+    const mime = String(att.mimeType || '').toLowerCase();
+    const isBinaryMultimodal =
+      mime.startsWith('image/') ||
+      mime.startsWith('audio/') ||
+      mime === 'application/pdf';
+
+    if (att.base64Data && isBinaryMultimodal) {
+      parts.push({
+        inline_data: {
+          mime_type: att.mimeType,
+          data: att.base64Data,
+        },
+      });
+    } else if (att.textContent) {
+      text += `\n\n[Documento adjunto: ${att.name}]\n${att.textContent}`;
+    } else {
+      text += `\n\n[Archivo adjunto: ${att.name} (${att.mimeType || 'archivo'})]`;
+    }
+  }
+
+  parts.push({ text: text || 'Analiza los archivos adjuntos.' });
+  return parts;
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Método no permitido' });
@@ -112,14 +169,15 @@ export default async function handler(req, res) {
 
     const sanitizedMessages = messages
       .slice(-20)
-      .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
       .map((m) => ({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: m.content.slice(0, 6000),
-      }));
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: typeof m?.content === 'string' ? m.content.slice(0, 6000) : '',
+        attachments: sanitizeAttachments(m?.attachments),
+      }))
+      .filter((m) => m.content.trim().length > 0 || m.attachments.length > 0);
 
     if (sanitizedMessages.length === 0) {
-      return res.status(400).json({ success: false, error: 'El mensaje no puede estar vacío.' });
+      return res.status(400).json({ success: false, error: 'El mensaje o adjunto no puede estar vacío.' });
     }
 
     const systemInstruction = buildSystemPrompt({ mode, style, notebook });
@@ -154,7 +212,17 @@ export default async function handler(req, res) {
           temperature: 0.7,
           messages: [
             { role: 'system', content: systemInstruction },
-            ...sanitizedMessages.map((m) => ({ role: m.role, content: m.content })),
+            ...sanitizedMessages.map((m) => {
+              let content = m.content;
+              for (const att of m.attachments) {
+                if (att.textContent) {
+                  content += `\n\n[Documento adjunto: ${att.name}]\n${att.textContent}`;
+                } else {
+                  content += `\n\n[Adjunto: ${att.name} (${att.mimeType})]`;
+                }
+              }
+              return { role: m.role, content: content || 'Analiza el adjunto.' };
+            }),
           ],
         }),
         signal: AbortSignal.timeout(25000),
@@ -182,7 +250,7 @@ export default async function handler(req, res) {
       });
     }
 
-    // Proveedor por defecto: Google Gemini REST API con Web Search Grounding
+    // Proveedor por defecto: Google Gemini REST API con Web Search Grounding y Multimodalidad
     const geminiKey = resolveKeyFromEnvOrBackend('GEMINI_API_KEY', customApiKey);
     if (!geminiKey) {
       return res.status(503).json({
@@ -200,7 +268,7 @@ export default async function handler(req, res) {
       system_instruction: { parts: [{ text: systemInstruction }] },
       contents: sanitizedMessages.map((m) => ({
         role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
+        parts: buildRestGeminiParts(m),
       })),
       generationConfig: {
         temperature: mode === 'web' ? 0.35 : 0.7,
